@@ -26,6 +26,8 @@ const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ATTACHMENT_FILE_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum size of a plain JSON API response body (10MiB).
 const MAX_JSON_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum size of the npm registry version response (256KiB).
+const MAX_VERSION_RESPONSE_BYTES: u64 = 256 * 1024;
 /// Maximum length of a single STDIN line in proxy mode (10MiB).
 const MAX_STDIN_LINE_BYTES: usize = 10 * 1024 * 1024;
 /// Overall timeout for a single API request, including the full response body (seconds).
@@ -502,7 +504,10 @@ async fn fetch_latest_version(client: &HttpClient) -> Option<String> {
         .send()
         .await
         .ok()?;
-    let data: Value = resp.json().await.ok()?;
+    let body = read_body_capped(resp, MAX_VERSION_RESPONSE_BYTES, "Version response")
+        .await
+        .ok()?;
+    let data: Value = serde_json::from_slice(&body).ok()?;
     data["version"].as_str().map(String::from)
 }
 
@@ -928,8 +933,11 @@ fn open_output_for_write(path: &Path, force: bool) -> Result<std::fs::File> {
 }
 
 /// Build the shared API client with connect, idle-read and overall timeouts.
+/// Redirects are refused: request bodies carry access tokens, and a 307/308
+/// would replay them to whatever host the redirect names.
 fn build_api_client() -> HttpClient {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(API_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(API_READ_TIMEOUT_SECS))
         .timeout(Duration::from_secs(API_TIMEOUT_SECS))
@@ -4220,6 +4228,13 @@ async fn parse_response(resp: reqwest::Response) -> Result<ParsedResponse> {
                         .context("Failed to parse SSE message data as JSON")?,
                 );
                 break;
+            }
+            // Checked after draining, so only an unterminated event counts.
+            if buf.len() > MAX_SSE_BUFFER_SIZE {
+                return Err(anyhow!(
+                    "SSE response too large (max {} bytes without a complete event)",
+                    MAX_SSE_BUFFER_SIZE
+                ));
             }
         }
 
@@ -8340,6 +8355,70 @@ mod tests {
             "write_file_guarded must refuse a symlinked target"
         );
         assert_eq!(std::fs::read(&outside).unwrap(), b"{}", "target untouched");
+    }
+
+    #[tokio::test]
+    async fn security_api_client_does_not_follow_redirects() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        });
+        let resp = build_api_client()
+            .post(format!("http://{addr}"))
+            .json(&json!({"token": "secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            307,
+            "redirect must be returned, not followed"
+        );
+        assert!(
+            target.accept().is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn security_parse_response_caps_unterminated_sse() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+            let chunk = vec![b'x'; 1024 * 1024];
+            for _ in 0..(MAX_SSE_BUFFER_SIZE / chunk.len()) + 2 {
+                if std::io::Write::write_all(&mut stream, &chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        let resp = build_api_client()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let err = parse_response(resp)
+            .await
+            .err()
+            .expect("unterminated SSE must fail");
+        assert!(
+            err.to_string().contains("too large"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
