@@ -791,17 +791,31 @@ fn build_download_client(allow_loopback: bool) -> Result<HttpClient> {
 }
 
 /// Reject symlink traversal for a path being created or written.
-/// Only the target and its direct parent are checked so system-level
-/// symlinks above the work area (e.g. /var -> /private/var on macOS)
-/// do not cause false rejections. Pair with `open_nofollow` for the
-/// final component so a swap between check and open is also refused.
+/// Every component inside the working directory is checked, since a cloned
+/// project may ship its own symlinks (e.g. `.claude` pointing elsewhere).
+/// Outside it only the target and its direct parent are checked, so system-level
+/// symlinks (e.g. /var -> /private/var on macOS) do not cause false rejections.
+/// Pair with `open_nofollow` for the final component so a swap between check
+/// and open is also refused.
 fn guard_no_symlink(path: &Path) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    for candidate in std::iter::once(path).chain(parent) {
+    guard_no_symlink_within(path, std::env::current_dir().ok().as_deref())
+}
+
+fn guard_no_symlink_within(path: &Path, base: Option<&Path>) -> Result<()> {
+    // Relative paths are resolved against the working directory, so all of
+    // their components are checked. A root base would cover system symlinks.
+    let base = base.filter(|b| b.parent().is_some());
+    let inside_base = path.is_relative() || base.is_some_and(|b| path.starts_with(b));
+    let depth = if inside_base { usize::MAX } else { 2 };
+    for candidate in path
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && Some(*p) != base)
+        .take(depth)
+    {
         if let Ok(meta) = std::fs::symlink_metadata(candidate) {
             if meta.file_type().is_symlink() {
                 return Err(anyhow!(
-                    "Refusing to write through symlink: {}",
+                    "Refusing to write through symlink: {} (replace it with a real file or directory and retry)",
                     candidate.display()
                 ));
             }
@@ -847,6 +861,14 @@ fn write_file_guarded(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     guard_no_symlink(path)?;
     let mut file = open_nofollow(path, false, mode)
         .with_context(|| format!("Failed to open {} for writing", path.display()))?;
+    // `mode` only applies on creation; tighten an existing private file before
+    // any secret is written to it.
+    #[cfg(unix)]
+    if mode & 0o077 == 0 {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("Failed to restrict permissions on {}", path.display()))?;
+    }
     file.write_all(content)
         .with_context(|| format!("Failed to write {}", path.display()))?;
     file.sync_all()
@@ -8480,6 +8502,50 @@ mod tests {
             response["result"]["content"],
             json!([]),
             "update notice must drop invalid versions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_guard_no_symlink_checks_every_ancestor_in_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(base.join("real/a/b")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("linked")).unwrap();
+        let err =
+            guard_no_symlink_within(&base.join("linked/a/b/c/file"), Some(&base)).unwrap_err();
+        assert!(
+            err.to_string().contains("linked"),
+            "error must name the symlink: {err}"
+        );
+        assert!(
+            guard_no_symlink_within(&base.join("real/a/b/file"), Some(&base)).is_ok(),
+            "real nested directories must be accepted"
+        );
+        // A symlink above the base is the user's own layout, not project content.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        assert!(
+            guard_no_symlink_within(&alias.join("real/a/file"), Some(&alias)).is_ok(),
+            "the base itself may be a symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_write_file_guarded_tightens_existing_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_file_guarded(&path, b"secret", 0o600).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "existing world-readable file must be tightened"
         );
     }
 
