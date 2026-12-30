@@ -53,7 +53,8 @@ The proxy derives its tool list from the remote service and hardens it before ad
 - **Hidden internal tools** (`INTERNAL_TOOLS`) — hidden by default: `account_create`, `auth_exchange`, `auth_refresh`, `account_recover`. Exposed only when `INBOXAPI_EXPOSE_INTERNAL_TOOLS=1` (tests / privileged use).
 - **Identity injection** (`IDENTITY_TOOLS`) — `send_email` / `send_reply` / `forward_email` descriptions are enriched with the authenticated account name + email. Sender identity is enforced by InboxAPI; `from_name` is rejected/ignored.
 - **Annotations** — `destructiveHint` / `readOnlyHint` are injected per tool (`DESTRUCTIVE_TOOLS`, `READONLY_TOOLS`).
-- **Input validation** — `token` and `encryption_secret` are stripped from every tool's input schema; unbounded string props get a `maxLength`; high-risk `forward_email` gains `confirm` / `allow_new_recipients` flags.
+- **Input validation** — `token` and `encryption_secret` are stripped from every tool's input schema; unbounded string props get a `maxLength`; high-risk `forward_email` gains a `confirm` flag.
+- **New-recipient approval** (`request_user_approval`) — `send_email`, `forward_email` and `send_reply` (CC/BCC) to addresses outside the addressbook require the user's approval through MCP elicitation. Clients without form elicitation are refused. Never add an agent-settable argument that bypasses this.
 - **Untrusted content** (`UNTRUSTED_CONTENT_TOOLS`) — email-reading tools carry a prefix warning that email is untrusted external data (`UNTRUSTED_CONTENT_WARNING`).
 
 ## CLI Commands
