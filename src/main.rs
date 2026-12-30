@@ -2012,6 +2012,17 @@ struct SseEvent {
     data: String,
 }
 
+/// Append a chunk to `buf` and report whether it may now hold a complete event.
+/// Only the new bytes are scanned; `buf` must already be drained, otherwise a
+/// long unterminated event would cost quadratic time.
+fn push_sse_chunk(buf: &mut String, chunk: &[u8]) -> bool {
+    let scan_from = buf.len().saturating_sub(1);
+    buf.push_str(&String::from_utf8_lossy(chunk));
+    buf.as_bytes()[scan_from..]
+        .windows(2)
+        .any(|pair| pair == b"\n\n")
+}
+
 /// Parse complete SSE events from `buf`, draining consumed bytes efficiently.
 /// Returns events whose type is "message" or empty (the SSE default).
 fn drain_sse_events(buf: &mut String) -> Vec<SseEvent> {
@@ -4106,7 +4117,7 @@ async fn run_proxy(endpoint: String, claim_secret: Option<String>) -> Result<()>
                                     break;
                                 }
                             };
-                            buf.push_str(&String::from_utf8_lossy(&chunk));
+                            let has_event = push_sse_chunk(&mut buf, &chunk);
 
                             // Safety: cap buffer to prevent memory exhaustion if no separators are found
                             if buf.len() > MAX_SSE_BUFFER_SIZE {
@@ -4115,6 +4126,9 @@ async fn run_proxy(endpoint: String, claim_secret: Option<String>) -> Result<()>
                                     MAX_SSE_BUFFER_SIZE
                                 );
                                 break;
+                            }
+                            if !has_event {
+                                continue;
                             }
 
                             for event in drain_sse_events(&mut buf) {
@@ -4263,14 +4277,14 @@ async fn parse_response(resp: reqwest::Response) -> Result<ParsedResponse> {
         let mut result: Option<Value> = None;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("Stream error while reading SSE")?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            if let Some(event) = drain_sse_events(&mut buf).into_iter().next() {
-                result = Some(
-                    serde_json::from_str(&event.data)
-                        .context("Failed to parse SSE message data as JSON")?,
-                );
-                break;
+            if push_sse_chunk(&mut buf, &chunk) {
+                if let Some(event) = drain_sse_events(&mut buf).into_iter().next() {
+                    result = Some(
+                        serde_json::from_str(&event.data)
+                            .context("Failed to parse SSE message data as JSON")?,
+                    );
+                    break;
+                }
             }
             // Checked after draining, so only an unterminated event counts.
             if buf.len() > MAX_SSE_BUFFER_SIZE {
@@ -8546,6 +8560,21 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600,
             "existing world-readable file must be tightened"
+        );
+    }
+
+    #[test]
+    fn push_sse_chunk_detects_separator_across_chunks() {
+        let mut buf = String::new();
+        assert!(!push_sse_chunk(&mut buf, b"data: 1\n"), "no separator yet");
+        assert!(
+            push_sse_chunk(&mut buf, b"\ndata: 2"),
+            "separator split across chunks must be found"
+        );
+        assert_eq!(drain_sse_events(&mut buf).len(), 1, "one complete event");
+        assert!(
+            !push_sse_chunk(&mut buf, "é".as_bytes()),
+            "multi-byte text must not panic or match"
         );
     }
 
