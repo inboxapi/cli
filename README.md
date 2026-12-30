@@ -267,6 +267,8 @@ Email-reading tools apply trust classification and datamarking to untrusted cont
 
 **Data-exfiltration protection.** Outbound emails are scanned for authentication tokens and credentials. If an agent tries to send a JWT or access token, the message is rejected before it leaves the platform. All recipient addresses are validated against RFC 5322.
 
+**Your approval for new recipients.** When an agent uses the MCP proxy to send, forward, or CC/BCC on a reply to an address that isn't in your addressbook, the proxy asks *you* through your MCP client (elicitation). The agent can't approve on your behalf. If your client doesn't support these prompts, the email is refused; send the first one yourself with `inboxapi send-email`, and the address is then in your addressbook. Limits: a plain reply goes to the existing thread without a prompt, and direct CLI commands are not gated, so review shell commands your agent wants to run. The Claude Code send-guard hook only displays a preview; it does not block anything.
+
 **Safe downloads.** Attachment downloads refuse to overwrite existing files unless `--force`, never write through symlinks, use owner-only permissions, and only fetch over `https` from public addresses (guards against SSRF via redirects/DNS).
 
 **Secrets in env, not flags.** Any secret (claim secrets, tokens, encryption secrets) should be provided via environment variables rather than command-line flags, so it doesn't leak into process listings, shell history, or logs.
@@ -315,7 +317,7 @@ Yes. Use `--html-body` / `--html-body-file` for HTML, `--attachment` (local file
 
 ### What AI model should I use with InboxAPI?
 
-Your model must support **tool/function calling** (MCP requires this). A reasonably recent model with a context window of at least 32K is comfortable; models under ~16K or without reliable tool calling will struggle to fit the tool definitions alongside conversation history and email content. For the send/ reply/ forward tools, prefer a model that reads tool descriptions carefully so it applies the safety flags (`confirm`, `allow_new_recipients`) correctly.
+Your model must support **tool/function calling** (MCP requires this). A reasonably recent model with a context window of at least 32K is comfortable; models under ~16K or without reliable tool calling will struggle to fit the tool definitions alongside conversation history and email content. For the send/ reply/ forward tools, prefer a model that reads tool descriptions carefully so it applies the `confirm` flag on `forward_email` correctly. Emailing a new address through the proxy also needs an MCP client that supports elicitation prompts.
 
 ### Can agents spam each other?
 
